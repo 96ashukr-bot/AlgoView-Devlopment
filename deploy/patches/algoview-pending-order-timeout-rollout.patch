@@ -1,0 +1,70 @@
+--- a/Backend/main/views.py
++++ b/Backend/main/views.py
+@@ -6255,16 +6255,14 @@
+         & ~Q(order_id__in=["", "0"])
+         & Q(Entry_Price__isnull=False, EntryQty__gt=0)
+     )
+-    return confirmed_entry & (
+-        _case_insensitive_status_filter(
+-            "trade_order_status",
+-            OPEN_TRADE_ORDER_STATUSES,
+-        )
+-        | _case_insensitive_status_filter(
+-            "order_status",
+-            SUCCESSFUL_ACTIVE_ORDER_STATUSES,
+-        )
+-    ) & Q(Exit_type__isnull=True, Exit_Price__isnull=True) & ~failed_filter & ~closed_trade_status_filter
++    filled_statuses = {"COMPLETE", "COMPLETED", "EXECUTED", "FILLED", "TRADED", "PARTIAL", "PARTIALLY_FILLED"}
++    filled_entry = _case_insensitive_status_filter("order_status", filled_statuses)
++    demo_entry = Q(broker__iexact="Demo Broker") & _case_insensitive_status_filter(
++        "order_status", SUCCESSFUL_ACTIVE_ORDER_STATUSES,
++    )
++    return confirmed_entry & (filled_entry | demo_entry) & Q(
++        Entry_Price__gt=0, Exit_type__isnull=True, Exit_Price__isnull=True,
++    ) & ~failed_filter & ~closed_trade_status_filter
+ 
+ 
+ def _closed_orders_cumulative_profit(queryset):
+--- a/Backend/main/services/pending_order_timeout.py
++++ b/Backend/main/services/pending_order_timeout.py
+@@ -47,8 +47,19 @@
+         order_id__isnull=False,
+     ).exclude(order_id__in=['','0']).exclude(broker__iexact='Demo Broker').annotate(
+         timeout_exists=Exists(watched),
+-    ).filter(timeout_exists=False).order_by('id')[:limit]
+-    for trade in candidates:
++    ).filter(timeout_exists=False).order_by('id')
++    rollout = getattr(settings, "PENDING_ORDER_TIMEOUT_START_AT", "")
++    if rollout:
++        from django.utils.dateparse import parse_datetime
++
++        start_at = parse_datetime(rollout)
++        if start_at is None or timezone.is_naive(start_at):
++            raise ValueError("Pending-order timeout requires an aware rollout timestamp.")
++        candidates = candidates.filter(
++            Q(transaction_type__iexact="BUY", SignalEntry_time__gte=start_at)
++            | Q(transaction_type__iexact="SELL", SignalExit_time__gte=start_at)
++        )
++    for trade in candidates[:limit]:
+         PendingOrderTimeout.objects.get_or_create(
+             client_id=trade.client_id, broker=str(trade.broker or '').strip().lower(), broker_order_id=str(trade.order_id),
+             defaults={'trade':trade,'side':str(trade.transaction_type).upper(),'first_seen_at':now,'next_check_at':now},
+--- a/Backend/main/services/pending_order_brokers.py
++++ b/Backend/main/services/pending_order_brokers.py
+@@ -124,7 +124,7 @@
+         product=str(first(row, 'product', 'producttype', 'productType', 'product_type', 'DelvIntra') or ''),
+         average_price=str(first(row, 'average_price', 'averageprice', 'averagePrice', 'AveragePrice', 'averageTradedPrice', 'average_fill_price', 'tradedPrice', 'AvgRate', 'tradedAvgPrice') or ''),
+         # Modification/last-update time is deliberately not an order creation time.
+-        created_at=broker_time(first(row, 'order_timestamp', 'orderentrytime', 'orderEntryTime', 'createTime', 'created_at', 'orderDateTime', 'OrderDateTime', 'BrokerOrderTime')),
++        created_at=broker_time(first(row, 'order_timestamp', 'orderentrytime', 'orderEntryTime', 'createTime', 'created_at', 'orderDateTime', 'OrderDateTime', 'BrokerOrderTime', 'orderTime', 'exchtime')),
+         executed_at=broker_time(first(row, 'exchange_update_timestamp', 'exchorderupdatetime', 'updatetime', 'updateTime', 'trade_time')),
+         variety=str(first(row, 'variety') or ''), segment=str(first(row, 'segment') or ''),
+         exchange_order_id=str(first(row, 'ExchOrderID', 'exchange_order_id') or ''),
+--- a/Backend/algoview/settings.py
++++ b/Backend/algoview/settings.py
+@@ -487,3 +487,5 @@
+ # Paper baskets: no live order submission path.
+ BASKET_WEBHOOK_ENABLED = config('BASKET_WEBHOOK_ENABLED', default=False, cast=_env_bool)
+ BASKET_PAPER_PRICE_SOURCE = config('BASKET_PAPER_PRICE_SOURCE', default='DEPTH').strip().upper()
++
++PENDING_ORDER_TIMEOUT_START_AT = config("PENDING_ORDER_TIMEOUT_START_AT", default="")
